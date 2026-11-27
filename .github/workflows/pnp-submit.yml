@@ -1,0 +1,122 @@
+name: PNP proof submission
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pnp-submit.yml
+      - .github/pnp-submission.json
+permissions: {}
+concurrency:
+  group: pnp-proof-submission
+  cancel-in-progress: false
+jobs:
+  relay:
+    if: github.repository == 'ali-hamdan-007/pequalnp-proofs' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install sealed-box support if needed
+        run: |
+          if ! /usr/bin/python3 -c 'import nacl.public' 2>/dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y python3-nacl
+          fi
+      - name: Verify identity and process checked proof
+        env:
+          GH_TOKEN: ${{ secrets.PNP_PR_TOKEN }}
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, re, time
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from datetime import datetime, timezone
+          from nacl.public import PrivateKey, SealedBox
+
+          owner = "ali-hamdan-007"
+          fork = f"{owner}/pequalnp-proofs"
+          upstream = "open-goat/pequalnp-proofs"
+          receipt = ".github/pnp-submission.json"
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path, payload=None, allow_missing=False):
+              require(path.startswith("/"), "Expected a GitHub API path")
+              headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                         "User-Agent": "pnp-fork-submitter", "X-GitHub-Api-Version": "2022-11-28"}
+              data = None if payload is None else json.dumps(payload).encode()
+              try:
+                  with urlopen(Request("https://api.github.com" + path, data=data, headers=headers), timeout=15) as r:
+                      return json.load(r)
+              except HTTPError as e:
+                  if allow_missing and e.code == 404:
+                      return None
+                  raise SystemExit(f"GitHub API returned HTTP {e.code} for {path.split('?')[0]}")
+
+          def report(message):
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  print(message, file=f)
+
+          token = os.environ.pop("GH_TOKEN", "")
+          require(token, "Missing Actions repository secret PNP_PR_TOKEN")
+          require(api("/user")["login"].lower() == owner, "Secret belongs to another account")
+          key = PrivateKey(hmac.digest(token.encode(), b"pnp-relay/sealed-receipt/v1", "sha256"))
+          report("Authenticated as " + owner + ". Receipt encryption public key: " + bytes(key.public_key).hex())
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          commit = event.get("head_commit") or {}
+          if os.environ["GITHUB_EVENT_NAME"] != "push" or commit.get("message") != "Submit checked PNP proof":
+              report("Credential check passed. No pull request requested.")
+              raise SystemExit(0)
+          control_sha = os.environ["GITHUB_SHA"]
+          files = api(f"/repos/{fork}/commits/{control_sha}")["files"]
+          require(len(files) == 1 and files[0]["filename"] == receipt
+                  and files[0]["status"] in ("added", "modified"), "Only the submission receipt may change")
+          latest = api(f"/repos/{fork}/git/ref/heads/main")["object"]["sha"]
+          require(control_sha == latest, "A newer control commit exists")
+          envelope = api(f"/repos/{fork}/contents/{receipt}?ref={control_sha}")
+          sealed = json.loads(base64.b64decode(envelope["content"]))["sealed"]
+          body = json.loads(SealedBox(key).decrypt(bytes.fromhex(sealed)))
+          unit, head, digest, lease = (body[k] for k in ("unit", "commit", "sha256", "lease"))
+          require(re.fullmatch(r"L-[a-z]+-[0-9]+", unit), "Invalid unit")
+          require(re.fullmatch(r"[a-f0-9]{40}", head) and re.fullmatch(r"[a-f0-9]{64}", digest), "Invalid checked object")
+          require(re.fullmatch(r"[A-Za-z0-9-]{1,64}", lease), "Invalid lease")
+          require(0 <= time.time() - body["checked_lease_at"] <= 300, "Lease confirmation is stale")
+          prefix = f"/repos/{upstream}"
+          current = api(f"/repos/{fork}/git/ref/heads/{unit}")["object"]["sha"]
+          require(current == head, "Proof branch moved")
+          prs = api(f"{prefix}/pulls?state=open&base=main&head={owner}:{unit}")
+          if prs:
+              require(len(prs) == 1 and prs[0]["head"]["sha"] == head, "Existing PR differs")
+              report(prs[0]["html_url"])
+              raise SystemExit(0)
+          main = api(prefix + "/commits/main")
+          base = main["sha"]
+          root = api(prefix + "/git/trees/" + main["commit"]["tree"]["sha"])
+          require(not root.get("truncated") and all(t["path"] != "STOP" for t in root["tree"]), "Upstream STOP or incomplete tree")
+          changes = api(f"{prefix}/compare/{base}...{owner}:{unit}")["files"]
+          require(len(changes) == 1 and changes[0]["status"] == "added", "Expected one added proof")
+          proof = changes[0]["filename"]
+          stem = unit[2:].replace("-", "_")
+          pattern = rf"lean/PEqualNP/Outside/(L_{stem}|R_{stem}_[1-9][0-9]{{0,2}}|V_{stem}__k[0-9]+)\.lean"
+          require(re.fullmatch(pattern, proof), "Unexpected proof path")
+          require(api(f"{prefix}/contents/{proof}?ref={base}", allow_missing=True) is None, "Unit is already on main")
+          blob = api(f"/repos/{fork}/git/blobs/" + changes[0]["sha"])
+          require(hashlib.sha256(base64.b64decode(blob["content"])).hexdigest() == digest, "Proof differs from local check")
+          with urlopen("https://pequalnp.com/desk/board", timeout=15) as r:
+              gaps = json.load(r)["gaps"]
+          card = next((g for g in gaps if g.get("id") == unit), {})
+          now = datetime.now(timezone.utc)
+          require(any(h.get("handle", "").lower() == owner and
+                      datetime.fromisoformat(h["expires_at"].replace("Z", "+00:00")) > now
+                      for h in card.get("holders", [])), "Desk does not show a live personal lease")
+          require(api(f"/repos/{fork}/git/ref/heads/{unit}")["object"]["sha"] == head, "Proof branch moved")
+          pr = api(prefix + "/pulls", {"title":unit, "base":"main", "head":owner + ":" + unit,
+                                       "body":"Lease: " + lease, "maintainer_can_modify":False})
+          require(pr["head"]["sha"] == head, "PR head changed during creation; inspect immediately")
+          report(pr["html_url"])
+          PY
