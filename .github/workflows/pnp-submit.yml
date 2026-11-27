@@ -51,6 +51,9 @@ jobs:
               data = None if payload is None else json.dumps(payload).encode()
               try:
                   with urlopen(Request("https://api.github.com" + path, data=data, headers=headers), timeout=15) as r:
+                      if path == "/user":
+                          scopes = {s.strip() for s in r.headers.get("X-OAuth-Scopes", "").split(",")}
+                          require(bool(scopes & {"repo", "public_repo"}), "GitHub did not confirm the requested public repository token scope")
                       return json.load(r)
               except HTTPError as e:
                   if allow_missing and e.code == 404:
@@ -65,6 +68,7 @@ jobs:
           token = os.environ.pop("GH_TOKEN", "")
           require(token, "Missing Actions repository secret PNP_PR_TOKEN")
           require(api("/user")["login"].lower() == owner, "Secret belongs to another account")
+          require(api("/repos/" + upstream)["full_name"].lower() == upstream, "Upstream is inaccessible")
           key = PrivateKey(hmac.digest(token.encode(), b"pnp-relay/sealed-receipt/v1", "sha256"))
           report("Authenticated as " + owner + ". Receipt encryption public key: " + bytes(key.public_key).hex())
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
