@@ -111,8 +111,14 @@ jobs:
           require(api(f"{prefix}/contents/{proof}?ref={base}", allow_missing=True) is None, "Unit is already on main")
           blob = api(f"/repos/{fork}/git/blobs/" + changes[0]["sha"])
           require(hashlib.sha256(base64.b64decode(blob["content"])).hexdigest() == digest, "Proof differs from local check")
-          with urlopen("https://pequalnp.com/desk/board", timeout=15) as r:
-              gaps = json.load(r)["gaps"]
+          board_request = Request("https://pequalnp.com/desk/board", headers={
+              "Accept": "application/json", "User-Agent": "pnp-fork-submitter/1.0 (ali-hamdan-007)"})
+          try:
+              with urlopen(board_request, timeout=15) as r:
+                  gaps = json.load(r)["gaps"]
+          except HTTPError as error:
+              retry = error.headers.get("Retry-After", "unspecified")
+              raise SystemExit(f"Mathematics board returned HTTP {error.code}. Retry-After: {retry}")
           card = next((g for g in gaps if g.get("id") == unit), {})
           now = datetime.now(timezone.utc)
           require(any(h.get("handle", "").lower() == owner and
